@@ -58,7 +58,7 @@ real LLM requires changing exactly one function.
 ## 6. Scope
 
 ### In scope
-- WS server (websockets 17.x), auth, heartbeat, connection lifecycle
+- WS server (hand-rolled RFC 6455, zero deps), auth, heartbeat, connection lifecycle
 - Event protocol + ReplayBuffer + RunRegistry
 - StreamingAgent runtime (reason_stream seam, tool-call streaming)
 - Bounded-queue backpressure + lagged + resume
@@ -86,7 +86,7 @@ real LLM requires changing exactly one function.
 ## 8. Assumptions & constraints
 
 - Single-process asyncio server; horizontal scale is a mapping, not a feature
-- websockets library handles RFC6455 correctness; value is in the layers above
+- RFC 6455 implemented in-repo (wsproto.py): handshake, masking, fragmentation, ping/pong, close — value is in the protocol itself plus the layers above
 - Token delay simulates LLM latency; real adapter plugs into reason_stream
 - "ACU/NFR" here = latency percentiles, queue bounds, memory ceilings —
   not GPU economics (that's model-forge)

@@ -1,6 +1,6 @@
 # PRD — stream-forge v1.1
 
-**Version**: 1.1 · **Status**: implemented · **Stack**: Python 3.10+, asyncio, websockets 17
+**Version**: 1.1 · **Status**: implemented · **Stack**: Python 3.10+, asyncio — **zero runtime dependencies** (RFC 6455 hand-rolled)
 
 ---
 
@@ -16,7 +16,8 @@ is deterministic so the entire pipeline is testable offline; the
 
 ```
             ┌──────────────────── StreamServer ────────────────────┐
- client ───►│ _handler(ws)                                          │
+ client ───►│ wsproto.handshake (HTTP Upgrade)                        │
+            │   └─ StreamServer._handler                              │
   WS/JSON   │   ├─ auth check (token) → close 4001                 │
             │   ├─ Connection{bounded queue, writer task}           │
             │   ├─ start → _run_task → agent.run() → events        │
@@ -43,6 +44,20 @@ is deterministic so the entire pipeline is testable offline; the
   `latest_id(run)`.
 - RunRegistry: id/task/status/started_at/ended_at/events count.
 
+### FR-2a Protocol codec (`wsproto.py`) — zero-dependency RFC 6455
+- HTTP/1.1 Upgrade handshake: request-line/header parse, method+Upgrade+
+  Connection+Key+Version validation, `Sec-WebSocket-Accept` =
+  base64(SHA1(key+GUID)) per RFC 6455 §4.1; optional subprotocol echo.
+- Frame codec both directions: FIN/RSV/opcode, 7/16/64-bit lengths,
+  **client→server masking enforced** (unmasked → protocol error),
+  server→client unmasked enforced, 1 MiB payload cap.
+- Opcodes: text(1)/binary(2)/close(8)/ping(9)/pong(10) + continuation(0);
+  fragmentation reassembly with `MAX_PAYLOAD` bound across fragments.
+- Control handling: ping→pong echo (payload preserved ≤125B),
+  close→echo close frame + `closed` flag, RSV/unknown-opcode rejection.
+- `client_connect()` helper = same codec masked for tests — the codec is
+  exercised symmetrically, not mocked.
+
 ### FR-2 Agent (`agent.py`)
 - `reason_stream(prompt, ctx) -> AsyncIterator[str]` — the LLM seam.
 - Narrative tool markers `[[TOOL:name {json}]]` → tool_call_start,
@@ -52,10 +67,10 @@ is deterministic so the entire pipeline is testable offline; the
   guarantee holds on failure.
 - metric event before run_end: ttft_ms, e2e_ms, tokens.
 
-### FR-3 Server (`server.py`)
-- `serve()` on ephemeral-or-fixed port; ping_interval/timeout 20s.
+### FR-3 Server (`server.py`) — raw asyncio streams
+- `asyncio.start_server` → `handshake()` → `WSConnection`; no framework.
 - Auth: `?token=` or `x-auth-token` header vs configured token; mismatch
-  → close(4001) before message loop.
+  → WS close(4001) before message loop.
 - Messages: start / subscribe / resume / ping.
 - Connection: `queue=maxsize` asyncio.Queue; `offer()` non-blocking →
   False increments dropped; writer task drains queue→ws.send.
@@ -63,6 +78,18 @@ is deterministic so the entire pipeline is testable offline; the
   on saturated queue (regression-tested).
 - Fanout: `_subs[run_id]` set; each event → offer to all subscribers;
   full queue → `lagged` notice (itself via offer, best-effort).
+
+### FR-3b LLM adapters (`llm.py`)
+- `anthropic_stream(model, system)` → Messages API SSE; text deltas via
+  `content_block_delta` events. Key: arg or `ANTHROPIC_API_KEY`.
+- `openai_compatible_stream(model, base_url)` → any `/chat/completions`
+  SSE endpoint (OpenAI, Azure/LiteLLM, Ollama, vLLM). Key:
+  `OPENAI_API_KEY`/`OPENAI_BASE_URL`.
+- Blocking SSE read runs in a daemon thread → `queue.Queue` →
+  `run_in_executor` bridge → `AsyncIterator[str]`. Errors surface as
+  exceptions mid-stream (never silent truncation).
+- `reason_stream_from_env()` picks provider by env; `--llm auto` uses it.
+- Adapters yield plain strings → plug into `StreamingAgent` unchanged.
 
 ### FR-4 Metrics (`metrics.py`)
 - RunMetrics: ttft (first token), token count, tool_calls, e2e,
@@ -78,6 +105,7 @@ is deterministic so the entire pipeline is testable offline; the
 ### FR-6 CLI (`cli.py`)
 - `run <task>`: headless event stream (human or --json).
 - `bench -n N`: aggregate latency report.
+- `run <task>` / `serve`: `--llm demo|auto|anthropic|openai --model M`.
 - `serve`: WS + dashboard with --token/--queue-size/--heartbeat.
 
 ## 4. Data model
@@ -139,6 +167,7 @@ from streamforge.agent import StreamingAgent
 from streamforge.server import StreamServer
 from streamforge.protocol import Event, ReplayBuffer
 agent = StreamingAgent(reason_stream=my_llm_stream, tools=my_tools)
+# real providers: reason_stream_from_env() / anthropic_stream() / openai_compatible_stream()
 srv = StreamServer(agent, auth_token="...", queue_size=1000)
 port = await srv.start("127.0.0.1", 0)
 ```

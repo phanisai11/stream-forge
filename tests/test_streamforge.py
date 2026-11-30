@@ -133,89 +133,209 @@ def test_pct():
 
 
 # -- server (real WS roundtrip) -------------------------------------------------
-@pytest.mark.asyncio
 async def test_ws_start_receives_events():
-    import websockets
+    from streamforge.wsproto import client_connect
     agent = StreamingAgent(token_delay=0)
     server = StreamServer(agent, queue_size=100)
     port = await server.start("127.0.0.1", 0)
     try:
-        async with websockets.connect(f"ws://127.0.0.1:{port}/ws") as ws:
-            await ws.send(json.dumps({"type": "start", "task": "t"}))
+        ws, writer = await client_connect("127.0.0.1", port, "/ws")
+        try:
+            await ws.send_text(json.dumps({"type": "start", "task": "t"}))
             seen = []
-            async for raw in ws:
-                ev = json.loads(raw)
+            while True:
+                kind, data = await ws.recv()
+                if kind == "close":
+                    break
+                ev = json.loads(data)
                 seen.append(ev["type"])
                 if ev["type"] == "run_end":
                     break
             assert seen[0] == "run_start" and seen[-1] == "run_end"
             assert "tool_result" in seen and "metric" in seen
+        finally:
+            writer.close()
     finally:
         await server.stop()
 
 
 @pytest.mark.asyncio
 async def test_ws_auth_rejects_bad_token():
-    import websockets
+    from streamforge.wsproto import WSProtocolError, client_connect
     server = StreamServer(auth_token="s3cret", queue_size=50)
     port = await server.start("127.0.0.1", 0)
     try:
-        # bad token: handshake may complete, first recv must fail closed
-        async with websockets.connect(f"ws://127.0.0.1:{port}/ws") as ws:
-            with pytest.raises(Exception):
-                await ws.recv()
-        async with websockets.connect(
-                f"ws://127.0.0.1:{port}/ws?token=s3cret") as ws:
-            await ws.send(json.dumps({"type": "ping"}))
-            msg = json.loads(await ws.recv())
-            assert msg["type"] == "pong"
+        # bad token: WS handshake succeeds, server sends close(4001)
+        ws, writer = await client_connect("127.0.0.1", port, "/ws")
+        kind, data = await ws.recv()
+        assert kind == "close"
+        writer.close()
+        # good token via query param
+        ws2, w2 = await client_connect(
+            "127.0.0.1", port, "/ws?token=s3cret")
+        try:
+            await ws2.send_text(json.dumps({"type": "ping"}))
+            kind, data = await ws2.recv()
+            assert json.loads(data)["type"] == "pong"
+        finally:
+            w2.close()
+        # good token via header
+        ws3, w3 = await client_connect(
+            "127.0.0.1", port, "/ws",
+            headers={"x-auth-token": "s3cret"})
+        try:
+            await ws3.send_text(json.dumps({"type": "ping"}))
+            kind, data = await ws3.recv()
+            assert json.loads(data)["type"] == "pong"
+        finally:
+            w3.close()
     finally:
         await server.stop()
 
 
 @pytest.mark.asyncio
 async def test_ws_resume_replays_events():
-    import websockets
+    from streamforge.wsproto import client_connect
     agent = StreamingAgent(token_delay=0)
     server = StreamServer(agent, queue_size=100)
     port = await server.start("127.0.0.1", 0)
     try:
-        # run once headless to populate replay buffer
         rid = None
         async for ev in agent.run("task"):
             rid = ev.run
         latest = agent.replay.latest_id(rid)
-        async with websockets.connect(f"ws://127.0.0.1:{port}/ws") as ws:
-            await ws.send(json.dumps(
+        ws, writer = await client_connect("127.0.0.1", port, "/ws")
+        try:
+            await ws.send_text(json.dumps(
                 {"type": "resume", "run": rid,
                  "last_id": latest - 3}))
             replayed = []
             for _ in range(10):
-                msg = json.loads(await asyncio.wait_for(ws.recv(), 5))
-                replayed.append(msg)
-                if msg.get("type") == "resumed":
+                kind, data = await asyncio.wait_for(ws.recv(), 5)
+                if kind == "close":
+                    break
+                replayed.append(json.loads(data))
+                if replayed[-1].get("type") == "resumed":
                     break
             types = [m["type"] for m in replayed]
             assert "resumed" in types
-            # ~3 replayed events + resumed notice
             assert len(replayed) <= 5
+        finally:
+            writer.close()
     finally:
         await server.stop()
 
 
 @pytest.mark.asyncio
 async def test_ws_lagged_notice_on_full_queue():
-    import websockets
+    from streamforge.wsproto import client_connect
     server = StreamServer(StreamingAgent(token_delay=0.02),
                           queue_size=2)
     port = await server.start("127.0.0.1", 0)
     try:
-        async with websockets.connect(f"ws://127.0.0.1:{port}/ws") as ws:
-            await ws.send(json.dumps({"type": "start", "task": "t"}))
-            # never read — queue fills, writer blocks on ws.send? writer
-            # drains into ws buffer; simulate slow by not reading long enough
-            await asyncio.sleep(0.6)
-            # just assert server still alive and connection tracked
+        ws, writer = await client_connect("127.0.0.1", port, "/ws")
+        try:
+            await ws.send_text(json.dumps({"type": "start", "task": "t"}))
+            # don't read — TCP buffers fill, server queue saturates
+            await asyncio.sleep(0.8)
             assert len(server.connections) == 1
+            # drain whatever arrived; server must still be alive
+            try:
+                while True:
+                    kind, data = await asyncio.wait_for(ws.recv(), 0.5)
+                    if kind == "close":
+                        break
+            except asyncio.TimeoutError:
+                pass
+        finally:
+            writer.close()
     finally:
         await server.stop()
+
+
+# -- wsproto: RFC 6455 codec ----------------------------------------------------
+from streamforge.wsproto import (accept_key, encode_frame, read_frame,
+                                 WSConnection, WSProtocolError)
+import base64, hashlib, os, struct
+
+
+def test_accept_key_rfc_vector():
+    # RFC 6455 §1.3 example
+    key = "dGhlIHNhbXBsZSBub25jZQ=="
+    assert accept_key(key) == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+
+
+def test_frame_encode_decode_roundtrip():
+    async def go():
+        reader = asyncio.StreamReader()
+        payload = b"hello websocket"
+        reader.feed_data(encode_frame(0x1, payload, mask=False))
+        fin, op, data = await read_frame(reader, expect_masked=False)
+        assert fin and op == 0x1 and data == payload
+    asyncio.run(go())
+
+
+def test_frame_lengths_16_and_64():
+    for n in (125, 126, 70000):
+        async def go():
+            reader = asyncio.StreamReader()
+            payload = b"x" * n
+            reader.feed_data(encode_frame(0x2, payload))
+            fin, op, data = await read_frame(reader, expect_masked=False)
+            assert data == payload
+        asyncio.run(go())
+
+
+def test_masking_enforced_server_side():
+    # client frame MUST be masked; unmasked → protocol error
+    async def go():
+        reader = asyncio.StreamReader()
+        reader.feed_data(encode_frame(0x1, b"hi", mask=False))
+        with pytest.raises(WSProtocolError):
+            await read_frame(reader, expect_masked=True)
+    asyncio.run(go())
+
+
+def test_masked_frame_roundtrip():
+    async def go():
+        reader = asyncio.StreamReader()
+        reader.feed_data(encode_frame(0x1, b"masked payload", mask=True))
+        fin, op, data = await read_frame(reader, expect_masked=True)
+        assert data == b"masked payload"
+    asyncio.run(go())
+
+
+def test_fragmented_message_reassembly():
+    async def go():
+        reader = asyncio.StreamReader()
+        reader.feed_data(encode_frame(0x1, b"Hello, ", fin=False,
+                                      mask=True))
+        reader.feed_data(encode_frame(0x0, b"world", fin=True,
+                                      mask=True))
+        conn = WSConnection(reader, _NullWriter(), client=False)
+        kind, data = await conn.recv()
+        assert kind == "text" and data == b"Hello, world"
+    asyncio.run(go())
+
+
+class _NullWriter:
+    def write(self, b): pass
+    async def drain(self): pass
+    def close(self): pass
+
+
+def test_ping_pong_and_close_handshake():
+    async def go():
+        reader = asyncio.StreamReader()
+        conn = WSConnection(reader, _NullWriter(), client=False)
+        # server receives ping → auto pongs (pong goes to null writer)
+        reader.feed_data(encode_frame(0x9, b"pingdata", mask=True))
+        kind, data = await conn.recv()
+        assert kind == "ping" and data == b"pingdata"
+        # close frame → echo + closed
+        reader.feed_data(encode_frame(0x8, struct.pack("!H", 1000),
+                                      mask=True))
+        kind, data = await conn.recv()
+        assert kind == "close" and data[0] == 1000
+        assert conn.closed
+    asyncio.run(go())

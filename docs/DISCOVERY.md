@@ -2,7 +2,7 @@
 
 ## Decisions
 
-- **websockets lib over hand-rolled RFC6455**: protocol correctness
+- **hand-rolled RFC 6455 over websockets lib**: protocol correctness is implemented in-repo (wsproto.py) — handshake, masking enforcement, fragmentation, control frames; the lib was rejected to keep the dependency surface at zero
   (masking, fragmentation, ping/pong) is a solved problem; the
   *interesting* engineering is backpressure/resume/fanout, which is
   hand-built here. Documented in PRD mapping.

@@ -3,7 +3,7 @@
 ## Strategy
 
 Unit tests for protocol/agent/metrics + **live WS integration tests**
-(real server, real client, ephemeral ports). 16 tests.
+(real server, real client, ephemeral ports) + wsproto codec unit tests (RFC vector, masking enforcement, fragmentation, ping/pong/close, 16/64-bit lengths). 23 tests.
 
 ## Cases
 

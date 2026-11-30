@@ -9,9 +9,30 @@ import sys
 import time
 
 from .agent import StreamingAgent
+from .llm import reason_stream_from_env
 from .metrics import MetricsHub
 from .protocol import Event, ReplayBuffer
 from .server import StreamServer
+
+
+def _agent(args) -> StreamingAgent:
+    rs = None
+    if getattr(args, "llm", "demo") != "demo":
+        if args.llm == "auto":
+            rs = reason_stream_from_env()
+        elif args.llm == "anthropic":
+            from .llm import anthropic_stream
+            rs = anthropic_stream(
+                **({"model": args.model} if args.model else {}))
+        elif args.llm == "openai":
+            from .llm import openai_compatible_stream
+            rs = openai_compatible_stream(
+                **({"model": args.model} if args.model else {}))
+        if rs is None:
+            print("warning: no LLM credentials in env; using demo "
+                  "reasoner", file=sys.stderr)
+    return StreamingAgent(reason_stream=rs,
+                          token_delay=args.token_delay)
 
 
 async def _collect(agent: StreamingAgent, task: str) -> list[Event]:
@@ -19,7 +40,7 @@ async def _collect(agent: StreamingAgent, task: str) -> list[Event]:
 
 
 def cmd_run(args) -> int:
-    agent = StreamingAgent(token_delay=args.token_delay)
+    agent = _agent(args)
     events = asyncio.run(_collect(agent, args.task))
     for ev in events:
         if args.json:
@@ -61,7 +82,7 @@ def cmd_bench(args) -> int:
 
 async def _serve(args) -> None:
     from .dashboard import DashboardServer
-    agent = StreamingAgent(token_delay=args.token_delay)
+    agent = _agent(args)
     server = StreamServer(agent, auth_token=args.token or None,
                           queue_size=args.queue_size,
                           heartbeat_s=args.heartbeat)
@@ -88,6 +109,9 @@ def main(argv=None) -> int:
     r.add_argument("task")
     r.add_argument("--token-delay", type=float, default=0.005)
     r.add_argument("--json", action="store_true")
+    r.add_argument("--llm", choices=["demo", "auto", "anthropic",
+                                     "openai"], default="demo")
+    r.add_argument("--model", default="")
 
     b = sub.add_parser("bench", help="run N tasks, report latency stats")
     b.add_argument("-n", type=int, default=5)
@@ -102,6 +126,9 @@ def main(argv=None) -> int:
                    help="per-connection outbound bound (backpressure)")
     s.add_argument("--heartbeat", type=float, default=30.0)
     s.add_argument("--token-delay", type=float, default=0.01)
+    s.add_argument("--llm", choices=["demo", "auto", "anthropic",
+                                     "openai"], default="demo")
+    s.add_argument("--model", default="")
 
     args = ap.parse_args(argv)
     if args.cmd == "run":

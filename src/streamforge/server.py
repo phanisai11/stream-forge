@@ -1,5 +1,7 @@
-"""WebSocket server: auth, bounded send queues (backpressure), heartbeats,
-run fanout to subscribers, resume via replay buffer.
+"""WebSocket server on raw asyncio + hand-rolled RFC 6455 (wsproto).
+
+No websockets dependency — the frame codec, handshake, masking, ping/pong,
+and close handshake are implemented in wsproto.py.
 
 Client protocol (JSON text frames):
   → {"type":"start","task":"..."}            start a run
@@ -15,23 +17,21 @@ import asyncio
 import json
 import time
 from typing import Optional
-
-import websockets
-from websockets.asyncio.server import ServerConnection, serve
+from urllib.parse import parse_qs, urlparse
 
 from .agent import StreamingAgent
 from .protocol import Event, ReplayBuffer, RunRegistry
+from .wsproto import WSConnection, WSProtocolError, handshake
 
 
 class Connection:
     """One WS client: bounded outbound queue = backpressure boundary."""
 
-    def __init__(self, ws: ServerConnection, queue_size: int = 1000):
+    def __init__(self, ws: WSConnection, queue_size: int = 1000):
         self.ws = ws
         self.queue: asyncio.Queue[Optional[str]] = asyncio.Queue(
             maxsize=queue_size)
         self.run_id: Optional[str] = None
-        self.last_seen_id = 0
         self.dropped = 0
         self._writer: Optional[asyncio.Task] = None
 
@@ -44,8 +44,8 @@ class Connection:
                 msg = await self.queue.get()
                 if msg is None:
                     return
-                await self.ws.send(msg)
-        except Exception:
+                await self.ws.send_text(msg)
+        except (WSProtocolError, ConnectionError):
             return
 
     def offer(self, payload: str) -> bool:
@@ -61,8 +61,6 @@ class Connection:
         if self._writer:
             self._writer.cancel()
             self._writer = None
-        # make room for the sentinel even when the queue is saturated,
-        # otherwise close() deadlocks on a lagged consumer
         try:
             self.queue.get_nowait()
         except asyncio.QueueEmpty:
@@ -70,6 +68,10 @@ class Connection:
         try:
             self.queue.put_nowait(None)
         except asyncio.QueueFull:
+            pass
+        try:
+            await self.ws.send_close(1001, "server shutdown")
+        except Exception:
             pass
 
 
@@ -86,15 +88,13 @@ class StreamServer:
         self.heartbeat_s = heartbeat_s
         self.connections: set[Connection] = set()
         self._subs: dict[str, set[Connection]] = {}
-        self._server = None
+        self._server: Optional[asyncio.base_events.Server] = None
 
     # -- lifecycle ---------------------------------------------------------
     async def start(self, host: str = "127.0.0.1", port: int = 8765
                     ) -> int:
-        self._server = await serve(self._handler, host, port,
-                                   ping_interval=20,
-                                   ping_timeout=20,
-                                   max_size=1 << 20)
+        self._server = await asyncio.start_server(
+            self._handler, host, port)
         return self._server.sockets[0].getsockname()[1]
 
     async def stop(self) -> None:
@@ -105,69 +105,89 @@ class StreamServer:
             await c.close()
 
     # -- connection handler --------------------------------------------------
-    async def _handler(self, ws: ServerConnection) -> None:
-        # auth: ?token=... required when auth_token set
-        if self.auth_token:
-            token = ws.request.headers.get("x-auth-token", "") or \
-                _query_param(ws.request.path, "token")
-            if token != self.auth_token:
-                await ws.close(code=4001, reason="unauthorized")
-                return
-        conn = Connection(ws, self.queue_size)
-        self.connections.add(conn)
-        conn.start_writer()
+    async def _handler(self, reader: asyncio.StreamReader,
+                       writer: asyncio.StreamWriter) -> None:
+        conn: Optional[Connection] = None
         try:
-            async for raw in ws:
-                try:
-                    msg = json.loads(raw)
-                except json.JSONDecodeError:
-                    continue
-                mtype = msg.get("type")
-                if mtype == "start":
-                    asyncio.create_task(self._run_task(conn, msg["task"]))
-                elif mtype == "subscribe":
-                    self._subscribe(conn, msg["run"])
-                    # replay recent events so the client catches up
-                    last = int(msg.get("last_id", 0))
-                    for ev in self.replay.since(msg["run"], last):
-                        conn.offer(ev.to_json())
-                elif mtype == "resume":
-                    self._subscribe(conn, msg["run"])
-                    for ev in self.replay.since(msg["run"],
-                                                 int(msg.get("last_id", 0))):
-                        conn.offer(ev.to_json())
-                    conn.offer(json.dumps({"type": "resumed",
-                                           "run": msg["run"],
-                                           "latest": self.replay.latest_id(
-                                               msg["run"])}))
-                elif mtype == "ping":
-                    conn.offer(json.dumps({"type": "pong",
-                                           "ts": time.time()}))
+            path, headers, _proto = await handshake(reader, writer)
+            if self.auth_token:
+                token = _query_param(path, "token") or \
+                    headers.get("x-auth-token", "")
+                if token != self.auth_token:
+                    ws = WSConnection(reader, writer)
+                    await ws.send_close(4001, "unauthorized")
+                    return
+            ws = WSConnection(reader, writer)
+            conn = Connection(ws, self.queue_size)
+            self.connections.add(conn)
+            conn.start_writer()
+            heartbeat = asyncio.create_task(self._heartbeat(conn))
+            try:
+                await self._message_loop(conn)
+            finally:
+                heartbeat.cancel()
+        except WSProtocolError:
+            pass
+        except (ConnectionError, asyncio.IncompleteReadError):
+            pass
         finally:
-            self.connections.discard(conn)
-            for subs in self._subs.values():
-                subs.discard(conn)
-            await conn.close()
+            if conn:
+                self.connections.discard(conn)
+                for subs in self._subs.values():
+                    subs.discard(conn)
+                await conn.close()
+            try:
+                writer.close()
+            except Exception:
+                pass
+
+    async def _message_loop(self, conn: Connection) -> None:
+        while True:
+            kind, data = await conn.ws.recv()
+            if kind == "close":
+                return
+            if kind != "text":
+                continue
+            try:
+                msg = json.loads(data)
+            except (json.JSONDecodeError, TypeError):
+                continue
+            mtype = msg.get("type")
+            if mtype == "start":
+                asyncio.create_task(self._run_task(conn, msg["task"]))
+            elif mtype in ("subscribe", "resume"):
+                self._subscribe(conn, msg["run"])
+                for ev in self.replay.since(msg["run"],
+                                             int(msg.get("last_id", 0))):
+                    conn.offer(ev.to_json())
+                if mtype == "resume":
+                    conn.offer(json.dumps(
+                        {"type": "resumed", "run": msg["run"],
+                         "latest": self.replay.latest_id(msg["run"])}))
+            elif mtype == "ping":
+                conn.offer(json.dumps({"type": "pong",
+                                       "ts": time.time()}))
+
+    async def _heartbeat(self, conn: Connection) -> None:
+        """WS-level ping frames keep intermediaries from idling out."""
+        try:
+            while True:
+                await asyncio.sleep(self.heartbeat_s)
+                await conn.ws.send_ping()
+        except Exception:
+            return
 
     # -- run execution + fanout ----------------------------------------------
     async def _run_task(self, origin: Connection, task: str) -> None:
-        rid_holder = {}
-
-        async def broadcast():
-            async for ev in self.agent.run(task):
-                rid_holder["rid"] = ev.run
-                payload = ev.to_json()
-                self._subscribe(origin, ev.run)
-                for c in list(self._subs.get(ev.run, set())):
-                    if not c.offer(payload):
-                        # slow consumer: tell it once, keep latest state via
-                        # replay on next subscribe/resume
-                        c.offer(json.dumps(
-                            {"type": "lagged", "run": ev.run,
-                             "dropped": c.dropped}))
-                await asyncio.sleep(0)  # yield to writer tasks
-
-        await broadcast()
+        async for ev in self.agent.run(task):
+            payload = ev.to_json()
+            self._subscribe(origin, ev.run)
+            for c in list(self._subs.get(ev.run, set())):
+                if not c.offer(payload):
+                    c.offer(json.dumps(
+                        {"type": "lagged", "run": ev.run,
+                         "dropped": c.dropped}))
+            await asyncio.sleep(0)  # yield to writer tasks
 
     def _subscribe(self, conn: Connection, run_id: str) -> None:
         conn.run_id = run_id
@@ -175,7 +195,4 @@ class StreamServer:
 
 
 def _query_param(path: str, name: str) -> str:
-    if "?" not in path:
-        return ""
-    from urllib.parse import parse_qs, urlparse
     return parse_qs(urlparse(path).query).get(name, [""])[0]

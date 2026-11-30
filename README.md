@@ -7,7 +7,7 @@ optional auth, live HTML dashboard, and latency NFR metrics.
 ## Quickstart
 
 ```bash
-python -m venv .venv && .venv/bin/pip install websockets
+python -m venv .venv   # zero runtime dependencies — RFC 6455 is hand-rolled in src/streamforge/wsproto.py
 PYTHONPATH=src .venv/bin/python -m streamforge run "Investigate payment-api 502s"
 
 PYTHONPATH=src .venv/bin/python -m streamforge serve --ws-port 8765 --http-port 8080
@@ -49,7 +49,8 @@ heartbeat · lagged`
 
 | Here | Production |
 |---|---|
-| websockets lib | AWS API Gateway WebSocket / Socket.IO / Ably |
+| wsproto.py (hand-rolled RFC 6455) | API Gateway WebSocket / Socket.IO / Ably |
+| llm.py SSE adapters | OpenAI/Anthropic streaming APIs |
 | token_delay demo | real LLM stream (Anthropic/OpenAI SSE) |
 | demo_tools | MCP tools via mcp-tool-gateway |
 | ReplayBuffer | Redis Streams / Kafka compacted topics |
