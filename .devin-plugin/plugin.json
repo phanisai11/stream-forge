@@ -1,0 +1,8 @@
+{
+  "name": "stream-forge",
+  "version": "1.0.0",
+  "description": "Real-time streaming agent runtime: WS protocol, backpressure, resume, dashboard, latency metrics",
+  "skills": ["stream-debug", "ws-protocol", "agent-tools"],
+  "rules": ["stream-safety"],
+  "workflows": ["stream-gated-change"]
+}
