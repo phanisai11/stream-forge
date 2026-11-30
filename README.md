@@ -50,7 +50,7 @@ heartbeat · lagged`
 | Here | Production |
 |---|---|
 | wsproto.py (hand-rolled RFC 6455) | API Gateway WebSocket / Socket.IO / Ably |
-| llm.py SSE adapters | OpenAI/Anthropic streaming APIs |
+| llm.py SSE adapters | Anthropic / OpenAI-compatible / **OpenRouter** streaming APIs |
 | token_delay demo | real LLM stream (Anthropic/OpenAI SSE) |
 | demo_tools | MCP tools via mcp-tool-gateway |
 | ReplayBuffer | Redis Streams / Kafka compacted topics |

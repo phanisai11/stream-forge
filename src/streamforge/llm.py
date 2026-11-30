@@ -152,10 +152,57 @@ def openai_compatible_stream(api_key: Optional[str] = None,
     return reason_stream
 
 
+def openrouter_stream(api_key: Optional[str] = None,
+                      model: str = "anthropic/claude-sonnet-4.5",
+                      system: str = "You are a concise SRE "
+                                   "incident copilot.",
+                      base_url: str = "https://openrouter.ai/api/v1"):
+    """reason_stream via OpenRouter — one key, hundreds of models.
+
+    OpenRouter is OpenAI-compatible; this pins the provider quirks
+    (HTTP-Referer/X-Title attribution headers) in one place.
+    """
+    key = api_key or os.environ.get("OPENROUTER_API_KEY")
+    if not key:
+        raise LLMStreamError("OPENROUTER_API_KEY not set")
+
+    def reason_stream(prompt: str, ctx: dict) -> AsyncIterator[str]:
+        body = {
+            "model": model, "stream": True,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": prompt},
+            ],
+        }
+        resp = _post(f"{base_url}/chat/completions",
+                     {"Authorization": f"Bearer {key}",
+                      "HTTP-Referer": "https://github.com/phanisai11/"
+                                      "stream-forge",
+                      "X-Title": "stream-forge"}, body)
+
+        def parse(obj):
+            try:
+                return obj["choices"][0]["delta"].get("content") or ""
+            except (KeyError, IndexError, TypeError):
+                return ""
+
+        q: "queue.Queue" = queue.Queue()
+        threading.Thread(target=_pump, args=(resp, q, parse),
+                         daemon=True).start()
+        return _to_async(q)
+
+    return reason_stream
+
+
 def reason_stream_from_env() -> Optional[object]:
-    """Pick a real provider from env, else None (demo reasoner)."""
+    """Pick a real provider from env, else None (demo reasoner).
+
+    Priority: Anthropic → OpenRouter → generic OpenAI-compatible.
+    """
     if os.environ.get("ANTHROPIC_API_KEY"):
         return anthropic_stream()
+    if os.environ.get("OPENROUTER_API_KEY"):
+        return openrouter_stream()
     if os.environ.get("OPENAI_API_KEY") or os.environ.get("OPENAI_BASE_URL"):
         return openai_compatible_stream(
             base_url=os.environ.get("OPENAI_BASE_URL",

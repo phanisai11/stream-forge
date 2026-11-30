@@ -28,6 +28,10 @@ def _agent(args) -> StreamingAgent:
             from .llm import openai_compatible_stream
             rs = openai_compatible_stream(
                 **({"model": args.model} if args.model else {}))
+        elif args.llm == "openrouter":
+            from .llm import openrouter_stream
+            rs = openrouter_stream(
+                **({"model": args.model} if args.model else {}))
         if rs is None:
             print("warning: no LLM credentials in env; using demo "
                   "reasoner", file=sys.stderr)
@@ -109,8 +113,8 @@ def main(argv=None) -> int:
     r.add_argument("task")
     r.add_argument("--token-delay", type=float, default=0.005)
     r.add_argument("--json", action="store_true")
-    r.add_argument("--llm", choices=["demo", "auto", "anthropic",
-                                     "openai"], default="demo")
+    r.add_argument("--llm", choices=["demo", "auto", "anthropic", "openai",
+                                     "openrouter"], default="demo")
     r.add_argument("--model", default="")
 
     b = sub.add_parser("bench", help="run N tasks, report latency stats")
@@ -126,8 +130,8 @@ def main(argv=None) -> int:
                    help="per-connection outbound bound (backpressure)")
     s.add_argument("--heartbeat", type=float, default=30.0)
     s.add_argument("--token-delay", type=float, default=0.01)
-    s.add_argument("--llm", choices=["demo", "auto", "anthropic",
-                                     "openai"], default="demo")
+    s.add_argument("--llm", choices=["demo", "auto", "anthropic", "openai",
+                                     "openrouter"], default="demo")
     s.add_argument("--model", default="")
 
     args = ap.parse_args(argv)

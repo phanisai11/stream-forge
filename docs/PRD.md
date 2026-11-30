@@ -85,6 +85,8 @@ is deterministic so the entire pipeline is testable offline; the
 - `openai_compatible_stream(model, base_url)` → any `/chat/completions`
   SSE endpoint (OpenAI, Azure/LiteLLM, Ollama, vLLM). Key:
   `OPENAI_API_KEY`/`OPENAI_BASE_URL`.
+- `openrouter_stream(model)` → OpenRouter (`OPENROUTER_API_KEY`), one key
+  for hundreds of models; attribution headers set.
 - Blocking SSE read runs in a daemon thread → `queue.Queue` →
   `run_in_executor` bridge → `AsyncIterator[str]`. Errors surface as
   exceptions mid-stream (never silent truncation).
@@ -105,7 +107,7 @@ is deterministic so the entire pipeline is testable offline; the
 ### FR-6 CLI (`cli.py`)
 - `run <task>`: headless event stream (human or --json).
 - `bench -n N`: aggregate latency report.
-- `run <task>` / `serve`: `--llm demo|auto|anthropic|openai --model M`.
+- `run <task>` / `serve`: `--llm demo|auto|anthropic|openai|openrouter --model M`.
 - `serve`: WS + dashboard with --token/--queue-size/--heartbeat.
 
 ## 4. Data model
