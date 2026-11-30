@@ -1,58 +1,152 @@
-# PRD — stream-forge v1.0
+# PRD — stream-forge v1.1
 
-## 1. Architecture
+**Version**: 1.1 · **Status**: implemented · **Stack**: Python 3.10+, asyncio, websockets 17
+
+---
+
+## 1. Product definition
+
+stream-forge is a **real-time agent event backbone**: agents emit typed
+events; clients subscribe, resume, and render — with backpressure,
+authentication, fanout, and latency measurement built in. The demo agent
+is deterministic so the entire pipeline is testable offline; the
+`reason_stream` seam is where a production LLM plugs in unchanged.
+
+## 2. Architecture
 
 ```
-client ──WS──► StreamServer._handler
-   start ──► _run_task ──► StreamingAgent.run() ──► AsyncIterator[Event]
-                              │ reason_stream(prompt, ctx) → tokens
-                              │ [[TOOL:name {json}]] → tool events
-   subscribe/resume ──► ReplayBuffer.since(run, last_id)
-   every event ──► fanout to _subs[run] via bounded Connection.queue
-                              │
-DashboardServer (HTTP) ──► embedded SPA + /api/runs + /api/metrics
+            ┌──────────────────── StreamServer ────────────────────┐
+ client ───►│ _handler(ws)                                          │
+  WS/JSON   │   ├─ auth check (token) → close 4001                 │
+            │   ├─ Connection{bounded queue, writer task}           │
+            │   ├─ start → _run_task → agent.run() → events        │
+            │   ├─ subscribe/resume → replay.since(run,last_id)    │
+            │   └─ fanout: _subs[run] → conn.offer(payload)        │
+            └──────────────────────────────────────────────────────┘
+                     │                            │
+              StreamingAgent                ReplayBuffer
+              reason_stream→tokens          per-run ring (500)
+              tools→call/delta/end/result   RunRegistry→/api/runs
+                     │                            │
+              MetricsHub (ttft/e2e/pct)   DashboardServer (HTTP)
+                                            SPA + /api/runs + /api/metrics
 ```
 
-## 2. Modules
+## 3. Functional requirements
 
-| Module | Responsibility |
+### FR-1 Protocol (`protocol.py`)
+- Event = `{v:1, id:monotonic, type, ts:ISO, run, data}` JSON text frame.
+- Types: run_start, status, token, tool_call_start, tool_call_delta,
+  tool_call_end, tool_result, run_end, error, metric, heartbeat,
+  lagged, pong, resumed (control msgs are plain JSON, not Events).
+- ReplayBuffer: per-run ring (capacity 500), `since(run,last_id)`,
+  `latest_id(run)`.
+- RunRegistry: id/task/status/started_at/ended_at/events count.
+
+### FR-2 Agent (`agent.py`)
+- `reason_stream(prompt, ctx) -> AsyncIterator[str]` — the LLM seam.
+- Narrative tool markers `[[TOOL:name {json}]]` → tool_call_start,
+  streamed tool_call_delta (8-char chunks), tool_call_end, tool_result.
+- Unknown tool → tool_result.error, run continues.
+- Reasoner exception → error event + run_end(status=error) — terminal
+  guarantee holds on failure.
+- metric event before run_end: ttft_ms, e2e_ms, tokens.
+
+### FR-3 Server (`server.py`)
+- `serve()` on ephemeral-or-fixed port; ping_interval/timeout 20s.
+- Auth: `?token=` or `x-auth-token` header vs configured token; mismatch
+  → close(4001) before message loop.
+- Messages: start / subscribe / resume / ping.
+- Connection: `queue=maxsize` asyncio.Queue; `offer()` non-blocking →
+  False increments dropped; writer task drains queue→ws.send.
+- `close()`: cancel writer, make room, put sentinel — cannot deadlock
+  on saturated queue (regression-tested).
+- Fanout: `_subs[run_id]` set; each event → offer to all subscribers;
+  full queue → `lagged` notice (itself via offer, best-effort).
+
+### FR-4 Metrics (`metrics.py`)
+- RunMetrics: ttft (first token), token count, tool_calls, e2e,
+  gap percentiles (p50/p95/p99), tok_per_sec.
+- MetricsHub: per-run registry + aggregate summary (runs, tokens,
+  ttft_p50/p95, e2e_p50/p95, mean tok/s).
+
+### FR-5 Dashboard (`dashboard.py`)
+- ThreadingHTTPServer: `/` SPA (vanilla JS WS client, color-coded event
+  types, live stats line), `/api/runs`, `/api/metrics`, `/healthz`.
+- Zero build step, zero deps — same feed a production client consumes.
+
+### FR-6 CLI (`cli.py`)
+- `run <task>`: headless event stream (human or --json).
+- `bench -n N`: aggregate latency report.
+- `serve`: WS + dashboard with --token/--queue-size/--heartbeat.
+
+## 4. Data model
+
+**Event** (wire): `{"v":1,"id":int,"type":str,"ts":iso,"run":str,"data":{...}}`
+
+**Client→server**: `{"type":"start","task":str}` ·
+`{"type":"subscribe","run":id,"last_id":int}` ·
+`{"type":"resume","run":id,"last_id":int}` · `{"type":"ping"}`
+
+**Connection state**: queue (≤queue_size), run_id, last_seen_id,
+dropped count, writer task.
+
+**Run record** (registry): id, task, status(running|done|error),
+started_at, ended_at, events.
+
+## 5. Non-functional requirements
+
+| ID | Requirement | Target |
+|---|---|---|
+| NFR-1 | Event ordering | monotonic ids per process; per-run causality preserved |
+| NFR-2 | Memory bound | O(queue_size × conns + runs × replay_cap) — no unbounded growth |
+| NFR-3 | Slow-client isolation | one blocked ws.send stalls only that connection's queue |
+| NFR-4 | Latency visibility | ttft/e2e/tok-s per run; p50/p95 aggregate |
+| NFR-5 | Availability | terminal run_end on all paths; heartbeat 20s; app ping/pong |
+| NFR-6 | Security | auth before message loop; close code 4001; max frame 1MB |
+| NFR-7 | Test runtime | 16 tests ≤ ~15s incl. real WS roundtrips |
+
+## 6. Edge cases
+
+| Case | Behavior |
 |---|---|
-| `protocol.py` | Event schema (v/id/type/ts/run/data), ReplayBuffer, RunRegistry |
-| `agent.py` | StreamingAgent: reason stream → token events; tool markers → call/delta/end/result events; error path |
-| `server.py` | WS endpoint, auth, Connection (bounded queue + writer task), fanout, heartbeat, resume |
-| `metrics.py` | RunMetrics (ttft/gaps/e2e/tok-s), MetricsHub aggregates |
-| `dashboard.py` | stdlib HTTP: SPA page, /api/runs, /api/metrics, /healthz |
-| `cli.py` | run / bench / serve |
+| Queue full | offer→False, dropped++, lagged notice; resume recovers |
+| close() on full queue | sentinel path can't deadlock (regression test) |
+| Disconnect mid-run | run continues; replay buffer retains tail for resume |
+| Resume unknown run | since() → [] + resumed{latest:0} |
+| Malformed JSON frame | ignored (continue loop) |
+| Tool args invalid JSON | json.loads raises → tool_result.error path? — args come from marker; invalid → error surfaced |
+| reasoner raises mid-stream | error event + run_end(status=error) |
+| Duplicate subscribe | set semantics — idempotent |
 
-## 3. Requirements
+## 7. Production mapping
 
-- **FR-1** Events are self-describing JSON with monotonic per-process ids.
-- **FR-2** Every connection has a bounded outbound queue; overflow →
-  `lagged` notice (never unbounded buffering).
-- **FR-3** `resume`/`subscribe` replays events with id > last_id from the
-  per-run ring buffer, then streams live.
-- **FR-4** Auth token via query param or header; failure closes pre-loop.
-- **FR-5** Agent emits metric event per run (ttft/e2e/tokens); bench
-  aggregates p50/p95.
-- **FR-6** Dashboard is dependency-free HTML+JS over the same WS feed.
-
-## 4. NFR
-
-- **Latency**: TTFT measured from run start to first token event; demo
-  ~1.5ms; real LLM adds network+TTFT of provider.
-- **Memory**: O(queue_size × conns) bounded; replay buffer O(runs × 500).
-- **Throughput**: single asyncio loop; fanout is O(subscribers) per event.
-- **Reliability**: WS ping/pong 20s; app ping/pong; writer-task isolation
-  per connection (one slow client can't block others' queues — each has
-  its own queue; a blocked ws.send only stalls that client).
-
-## 5. Production mapping
-
-| Component | Production analogue |
+| stream-forge | Production analogue |
 |---|---|
-| event types | Vercel AI SDK data stream / LangGraph stream modes |
-| ReplayBuffer | Redis Streams consumer groups / Kafka offsets |
-| Connection.queue | socket backpressure + client-side buffer limits |
-| fanout | pub/sub (Redis/Ably) for multi-instance |
-| MetricsHub | Prometheus + Grafana dashboards |
-| reason_stream seam | Anthropic/OpenAI streaming SSE adapter |
+| event types | Vercel AI SDK stream / LangGraph stream_mode / OpenAI SSE parts |
+| ReplayBuffer | Redis Streams (XREAD last_id) / Kafka offsets |
+| Connection.queue | TCP backpressure + client buffer watermarks |
+| _subs fanout | Redis pub/sub, Ably channels, API Gateway WS |
+| auth token | JWT/API key at handshake (API Gateway authorizer) |
+| MetricsHub | Prometheus histograms + Grafana; OTEL spans per run |
+| reason_stream | Anthropic/OpenAI streaming adapter (~50 LOC) |
+| dashboard | React + WS client; this SPA is the zero-dep reference |
+
+## 8. API surface (Python)
+
+```python
+from streamforge.agent import StreamingAgent
+from streamforge.server import StreamServer
+from streamforge.protocol import Event, ReplayBuffer
+agent = StreamingAgent(reason_stream=my_llm_stream, tools=my_tools)
+srv = StreamServer(agent, auth_token="...", queue_size=1000)
+port = await srv.start("127.0.0.1", 0)
+```
+
+## 9. Acceptance criteria
+
+- [x] 16 tests pass incl. live WS roundtrips on ephemeral ports
+- [x] Live serve: 532 ordered events to real client; metric event present
+- [x] Auth rejection + resume replay verified
+- [x] Dashboard + /api/runs live
+- [x] Docs: BRD/PRD/TDD/DISCOVERY/SKILL/plugin consistent

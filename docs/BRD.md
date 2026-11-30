@@ -1,49 +1,109 @@
 # BRD — stream-forge
 
-## 1. Business problem
+**Version**: 1.1 · **Status**: approved-for-build · **Owner**: realtime platform
 
-Agent products live or die on perceived latency: users watch tokens
-appear, tool calls execute visibly, and dashboards update live. But
-naive streaming breaks in production — slow clients OOM the server,
-dropped connections lose context, and "is it fast?" has no numbers.
-This project builds the real-time substrate: a typed event protocol,
-backpressure, resumability, auth, a live dashboard, and latency metrics.
+---
 
-## 2. Objectives
+## 1. Executive summary
 
-- **BO-1**: Stream agent execution as typed events — tokens, tool calls
-  (with streamed args), results, metrics — not opaque blobs.
-- **BO-2**: Survive slow consumers — bounded queues + lagged notices +
-  replay-based resume instead of memory blowups or silent loss.
-- **BO-3**: Multi-client fanout — one run, N live viewers.
-- **BO-4**: Prove latency — TTFT/e2e/tokens-per-sec per run, p50/p95
-  across runs.
-- **BO-5**: Ship a product surface — embedded dashboard over the same
-  feed a real client would use.
+Agent products are judged in real time: users watch tokens stream, tool
+calls execute visibly, and operations dashboards update live. But naive
+streaming fails in production — slow clients exhaust server memory,
+dropped connections lose run context, fanout doesn't scale past one
+process, and "is it fast enough?" has no measurable answer.
 
-## 3. Scope
+**stream-forge** is the real-time substrate for agent systems: a typed
+WebSocket event protocol, bounded-queue backpressure, replay-based
+resumability, multi-client fanout, optional auth, a live dashboard, and
+per-run latency metrics — all verifiable with live-socket tests.
 
-**In**: WS server (websockets lib), event protocol + replay buffer,
-streaming agent runtime (pluggable reasoner + tools), backpressure,
-auth, heartbeat, run registry, metrics hub, embedded dashboard, CLI
-(run/bench/serve), tests with real WS clients.
+## 2. Business context
 
-**Out**: horizontal scaling (Redis fanout), TLS termination, binary
-frames, exactly-once semantics, real LLM integration (seam provided).
-
-## 4. Success criteria
-
-- `serve` + real WS client: full event sequence received in order.
-- Slow consumer gets `lagged` notice; `resume` replays missed events.
-- Bad token rejected; dashboard renders live feed; `/api/runs` lists runs.
-- `bench` reports ttft/e2e percentiles.
-- 16 tests green.
-
-## 5. Risks
-
-| Risk | Mitigation |
+| Driver | Detail |
 |---|---|
-| Unbounded queues OOM server | bounded queue + lagged + resume |
-| Event loss on disconnect | replay buffer + last_id resume |
-| Auth bypass | token checked before handler loop |
-| Demo reasoner looks fake | reason_stream is a documented seam — swap for LLM SSE |
+| Perceived latency = product quality | Streaming UX is table stakes for agent/copilot products (ChatGPT, Devin, Cursor) |
+| Agents emit structured streams | Tokens AND tool calls AND status — a protocol problem, not just piping text |
+| Production failure modes are specific | Slow consumers, reconnects, auth, multi-viewer fanout — each has a known pattern |
+| FDE relevance | Google/Scale interviews probe low-latency design; this is the artifact that answers |
+
+## 3. Problem statement
+
+**Current state**: agent demos print text; nothing handles backpressure,
+resume, auth, fanout, or latency measurement.
+
+**Desired state**: a protocol + runtime where every production concern is
+implemented and testable — and where swapping the demo reasoner for a
+real LLM requires changing exactly one function.
+
+## 4. Stakeholders
+
+| Stakeholder | Interest |
+|---|---|
+| Agent developer | Emits events; plugs in LLM reasoner + tools |
+| Frontend/dashboard consumer | Subscribes, resumes, renders |
+| Platform/SRE | Queue bounds, heartbeats, auth, metrics |
+| Interviewer | Verifies protocol + backpressure reasoning |
+
+## 5. Business objectives
+
+| ID | Objective | Measure |
+|---|---|---|
+| BO-1 | Typed streaming protocol | 11 event types, monotonic ids, terminal run_end guaranteed |
+| BO-2 | Backpressure that degrades gracefully | bounded queues, lagged notices, no unbounded memory |
+| BO-3 | Resumable feeds | last_id replay from per-run ring buffer |
+| BO-4 | Multi-client fanout | N subscribers, one execution, isolated writer tasks |
+| BO-5 | Latency evidence | TTFT/e2e/tokens per run; p50/p95 in bench |
+| BO-6 | Product surface | zero-dep dashboard over the same feed |
+
+## 6. Scope
+
+### In scope
+- WS server (websockets 17.x), auth, heartbeat, connection lifecycle
+- Event protocol + ReplayBuffer + RunRegistry
+- StreamingAgent runtime (reason_stream seam, tool-call streaming)
+- Bounded-queue backpressure + lagged + resume
+- MetricsHub (ttft/gaps/e2e/tok-s, aggregates)
+- Embedded dashboard SPA + /api/runs + /api/metrics
+- CLI run/bench/serve; live-socket tests; docs; plugin
+
+### Out of scope
+- Multi-instance fanout (Redis pub/sub) → documented mapping
+- TLS termination, binary/protobuf framing
+- Real LLM adapter (seam documented; demo reasoner deterministic)
+- Persistence of streams (mapping to data-forge/agent-evals noted)
+
+## 7. Success criteria
+
+| Criterion | Evidence |
+|---|---|
+| Protocol correctness | live WS test: ordered run_start→run_end, all event types |
+| Backpressure | saturated queue → lagged; close() can't deadlock |
+| Resume | last_id-3 replay returns exactly the missed tail + notice |
+| Auth | bad token closed before events; good token → pong |
+| Observability | metric event per run; bench p50/p95 |
+| Product | dashboard renders live feed; /api/runs lists runs |
+
+## 8. Assumptions & constraints
+
+- Single-process asyncio server; horizontal scale is a mapping, not a feature
+- websockets library handles RFC6455 correctness; value is in the layers above
+- Token delay simulates LLM latency; real adapter plugs into reason_stream
+- "ACU/NFR" here = latency percentiles, queue bounds, memory ceilings —
+  not GPU economics (that's model-forge)
+
+## 9. Risk register
+
+| Risk | Likelihood | Impact | Mitigation |
+|---|---|---|---|
+| Slow consumer OOMs server | Medium | High | bounded queue + lagged + resume — tested |
+| Event loss on disconnect | Medium | High | replay buffer + last_id — tested |
+| One blocked socket stalls all | Low | High | per-conn writer task isolation |
+| Protocol drift breaks clients | Medium | Medium | versioned events (v:1), monotonic ids, terminal guarantee |
+| Demo reasoner perceived as fake | Medium | Low | documented seam; production adapter is one function |
+
+## 10. Roadmap
+
+- **v1.1** (done): core protocol + backpressure + resume + dashboard + docs
+- **v1.2**: real LLM SSE adapter (Anthropic/OpenAI) behind reason_stream
+- **v1.3**: Redis fanout for multi-instance; stream persistence
+- **v2.0**: binary framing, consumer groups, SLA-tiered queues
