@@ -43,7 +43,7 @@ heartbeat · lagged`
 - `run` headless: 499-token narrative + 3 streamed tool calls + metrics.
 - `serve`: real WS client received 532 events; dashboard + `/api/runs`
   live; auth rejects bad tokens; resume replays missed events.
-- 16 tests including live WS roundtrips on ephemeral ports.
+- 23 tests including live WS roundtrips on ephemeral ports, RFC 6455 codec unit tests, and LLM adapter coverage.
 
 ## Production mapping
 
